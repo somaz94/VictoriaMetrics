@@ -1184,3 +1184,106 @@ func mustParseRelabelConfigs(config string) *promrelabel.ParsedConfigs {
 	}
 	return pcs
 }
+
+func TestFloatLabelValueNormalizer(t *testing.T) {
+	f := func(v, resultExpected string) {
+		t.Helper()
+		result := floatLabelValueNormalizer.Transform(v)
+		if result != resultExpected {
+			t.Fatalf("unexpected result for %q; got %q; want %q", v, result, resultExpected)
+		}
+	}
+
+	f("0", "0.0")
+	f("1", "1.0")
+	f("-1", "-1.0")
+	f("100000", "100000.0")
+	f("1000000", "1e+06")
+	f("1e6", "1e+06")
+	f("1E6", "1e+06")
+	f("1.00", "1.0")
+	f("0.5", "0.5")
+	f("0.99", "0.99")
+	f("0.001", "0.001")
+	f("0.00001", "1e-05")
+	f("+Inf", "+Inf")
+	f("Inf", "+Inf")
+	f("-Inf", "-Inf")
+	f("NaN", "NaN")
+	f("", "")
+	f("foo", "foo")
+}
+
+func TestScrapeWorkScrapeInternalNormalizeLeAndQuantileLabels(t *testing.T) {
+	f := func(t *testing.T, streamParse, normalize bool, dataExpected string) {
+		t.Helper()
+
+		oldNormalize := *normalizeLeAndQuantileLabels
+		*normalizeLeAndQuantileLabels = normalize
+		defer func() {
+			*normalizeLeAndQuantileLabels = oldNormalize
+		}()
+
+		var sw scrapeWork
+		sw.Config = &ScrapeWork{
+			StreamParse:   streamParse,
+			ScrapeTimeout: time.Second,
+			MaxScrapeSize: maxScrapeSize.N,
+		}
+		sw.ReadData = func(dst *chunkedbuffer.Buffer) (bool, error) {
+			dst.MustWrite([]byte(`
+foo_bucket{le="1"} 1
+foo_bucket{le="+Inf"} 2
+bar{quantile="1"} 3
+baz{foo="1"} 4
+`))
+			return false, nil
+		}
+		var mu sync.Mutex
+		var tss []prompb.TimeSeries
+		sw.PushData = func(_ *auth.Token, wr *prompb.WriteRequest) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, ts := range wr.Timeseries {
+				if isAutoMetric(ts.Labels[0].Value) {
+					continue
+				}
+				tss = append(tss, prompb.TimeSeries{
+					Labels:  append([]prompb.Label{}, ts.Labels...),
+					Samples: append([]prompb.Sample{}, ts.Samples...),
+				})
+			}
+		}
+		if streamParse {
+			protoparserutil.StartUnmarshalWorkers()
+			defer protoparserutil.StopUnmarshalWorkers()
+		}
+
+		timestamp := int64(123000)
+		tsmGlobal.Register(&sw)
+		defer tsmGlobal.Unregister(&sw)
+		if err := sw.scrapeInternal(timestamp, timestamp); err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+		if err := expectEqualTimeseries(tss, parseData(dataExpected)); err != nil {
+			t.Fatalf("unexpected time series: %s", err)
+		}
+	}
+
+	for _, streamParse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streamParse=%v", streamParse), func(t *testing.T) {
+			f(t, streamParse, false, `
+foo_bucket{le="1"} 1 123
+foo_bucket{le="+Inf"} 2 123
+bar{quantile="1"} 3 123
+baz{foo="1"} 4 123
+`)
+			f(t, streamParse, true, `
+foo_bucket{le="1.0"} 1 123
+foo_bucket{le="+Inf"} 2 123
+bar{quantile="1.0"} 3 123
+baz{foo="1"} 4 123
+`)
+		})
+	}
+}
